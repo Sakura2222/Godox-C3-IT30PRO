@@ -1,10 +1,71 @@
-# Godox-S3-Trigger
+# Godox-C3-IT30PRO（ESP32-C3 SuperMini 神牛无线引闪控制器）
+
+基于一块几块钱的 **ESP32-C3 SuperMini（4MB Flash）** 硬件直驱 2.4GHz I/Q 射频，无线引闪并远程调参 **神牛 iT30 Pro** 及 Godox X 系统闪光灯（同时完整保留上游 Waveshare ESP32-S3 触摸墨水屏目标支持）。
+
+> 本仓库基于 [YuchanHu/Godox-S3-Trigger](https://github.com/YuchanHu/Godox-S3-Trigger) 移植与扩展，遵循 **GPL-3.0-or-later** 开源协议。
+>
+> **本项目仅用于学习、协议研究与实验。使用者须遵守所在地无线电管理法规，确认频段、发射功率、杂散和设备使用条件，取得所需许可后开展实验。**
+
+---
+
+## ✨ ESP32-C3 SuperMini 新增核心特性
+
+1. **📸 相机热靴机械快门极速同步引闪（Sony ZV-E10 等实测通过）**
+   - **`GPIO4` 接热靴中心触点（X-Sync）**，**`GND` 接热靴金属侧边地**（内部已启用上拉与下降沿 IRAM 中断 + 触点释放消抖）。
+   - 热靴待命期间每 `950ms` 自动发送 `PREPARE` 保活，快门闭合瞬间零 DSP 直接发射预置波形：**首包 `3.45ms`、3 连发 `6.01ms` 内完成**，稳定跑进索尼 ZV-E10 `1/160s`（`6.25ms`）机械快门全开窗口。
+   - **板载 `BOOT` 键（`GPIO9`）一键双模切换**：
+     - **短按**：切换「📸 相机热靴待命模式（蓝灯 `GPIO8` 常亮，每次快门引闪闪烁反馈）」⇄「📶 蓝牙/网页调参模式（蓝灯熄灭，自动恢复 BLE 广播）」。
+     - **长按（≥0.55s）**：立即无线试闪一次。
+2. **📱 免安装单文件 Web 控制台（`web/index.html`）**
+   - 同时支持 **Web Bluetooth（手机/电脑 Chrome/Edge 蓝牙无线连接 `Godox-C3`）** 与 **WebSerial（USB-C 有线直连）**。
+   - 支持远程修改频道（`CH1–32`）、无线 ID（`OFF / 01–99`）、组别（`ALL / A–E`）、手动功率（`1/128` ~ `1/1`）、推送功率至灯屏（`sync`）及远程试闪。
+3. **🔍 免触碰主动轮询寻灯 + 7 步二分法秒锁未知非 0 ID**
+   - 闪光灯只需保持在 **`RX`（无线从属接收）模式**，全程无需触碰闪光灯屏幕或按键：
+     - **全 ID 通杀轮询（`prange`）**：单频道一次性批量横扫全部 100 个 ID（`OFF + 01~99`），逐频道试闪寻灯；
+     - **7 步二分折半定位**：看到闪光灯亮起点击锁定后，自动折半范围（`50 → 25 → 12 → 6 → 3 → 2 → 1`），约 10 秒精准找出未知非 0 ID 并同步为主控参数。
+4. **📡 纯定点整数 FFT + GFSK 空中信号扫描与群闪（`JOINT`）**
+   - 针对无硬件 FPU 的 ESP32-C3 将 9 窗 FFT 与鉴频器全部重写为 32 位定点整数运算，单帧解码从 `152ms` 降至 **`5.5ms`（提速 28 倍）**，支持捕获外部 `TX` 主控引闪器信号及多组合群闪。
+
+---
+
+## 🔌 ESP32-C3 SuperMini 硬件接线与刷入
+
+### 1. 热靴与板载引脚定义
+
+| ESP32-C3 SuperMini 引脚 | 连接目标 / 功能 |
+| --- | --- |
+| `GPIO4` | 相机热靴中心触点（X-Sync 快门同步，接地触发） |
+| `GND` | 相机热靴金属底座外壳（共地） |
+| `GPIO9`（板载 `BOOT`） | 短按：切换热靴待命 ⇄ 蓝牙调参；长按：立即试闪 |
+| `GPIO8`（板载蓝灯） | 常亮：热靴极速待命；灭：蓝牙空闲；快闪：正在发射/扫描 |
+| `USB-C` | 5V 供电（充电宝/机身供电）或连接电脑串口 / WebSerial |
+
+### 2. 编译与烧录（ESP-IDF v5.5.x）
+
+```powershell
+# 构建 ESP32-C3 固件并自动校验 RF SRAM 内存边界 (0x3fca0000..0x3fcc0000)
+./tools/build.ps1 -IdfPath C:\tools\esp-idf-v5.5.4 -Target esp32c3
+
+# 烧录至串口（将 COM6 替换为实际端口）
+python -m esptool --chip esp32c3 -p COM6 -b 921600 --before usb_reset --after hard_reset write_flash "@build_c3/flash_args"
+```
+
+### 3. 打开网页控制台
+
+使用本地 HTTP 服务（或托管至 HTTPS / GitHub Pages）在桌面端或 Android **Chrome / Edge** 打开 `web/index.html`：
+
+```powershell
+python -m http.server 8088 --directory web
+# 浏览器访问 http://localhost:8088
+```
+
+---
+
+## 原生墨水屏版本说明（ESP32-S3 上游兼容）
 
 用一块触摸墨水屏 ESP32-S3 控制神牛闪光灯，支持单个 CH / ID 的连续引闪，以及扫描现场引闪信号后的多组合共同引闪。射频收发使用 ESP32-S3 内置硬件。
 
-当前版本 **v0.6.5**，固定 **ESP-IDF v5.5.5**，适配 Waveshare ESP32-S3-ePaper-1.54 的 200 × 200 触摸屏设备。
-
-**本项目仅用于学习、协议研究与实验。使用者须遵守所在地无线电管理法规，确认频段、发射功率、杂散和设备使用条件，取得所需许可后开展实验。**
+适配 Waveshare ESP32-S3-ePaper-1.54 的 200 × 200 触摸屏设备（构建时传 `-Target esp32s3`）。
 
 ![实际固件 UI，依次为主菜单、引闪控制、频道编辑、共同引闪、信号接收、运行计数](docs/images/overview.png)
 
