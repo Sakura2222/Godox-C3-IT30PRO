@@ -401,6 +401,8 @@ let bleGattChain = Promise.resolve();
 let blePollBusy = false;
 let pendingBleCmds = [];
 let serialPort = null, serialWriter = null, serialReader = null, usbPollTimer = null;
+let webUsbDev = null, webUsbEpIn = 0, webUsbEpOut = 0, webUsbPktSize = 64;
+let webUsbDataIf = -1, webUsbCtrlIf = -1, webUsbReading = false;
 
 function withTimeout(promise, ms) {
   return Promise.race([
@@ -625,7 +627,11 @@ async function toggleBle() {
     return;
   }
   if (!navigator.bluetooth) {
-    alert('当前浏览器不支持 Web Bluetooth！请使用 Android Chrome / Edge，且通过 HTTPS 或 localhost 访问。');
+    if (!window.isSecureContext) {
+      alert('当前页面通过非加密 HTTP 局域网地址打开，手机浏览器隐藏了蓝牙与 USB 接口！\n\n请改用 HTTPS 地址（例如开启 GitHub Pages）打开本页面。');
+    } else {
+      alert('当前浏览器不支持 Web Bluetooth！请使用 Android Chrome / Edge（避免在微信等内置浏览器中打开）。');
+    }
     return;
   }
   try {
@@ -749,42 +755,285 @@ async function onBleDisconnected() {
   document.getElementById('btnBle').textContent = '📶 蓝牙连接 (BLE)';
 }
 
-/* ---------------- WebSerial (USB-C) ---------------- */
+/* ---------------- WebSerial (Desktop) + WebUSB (Android OTG Fallback) ---------------- */
+const WEBUSB_FILTERS = [
+  { vendorId: 0x303a }, // Espressif native USB (ESP32-C3 0x1001, ESP32-S3, S2, C6, H2)
+  { vendorId: 0x10c4 }, // Silicon Labs CP2102 / CP210x
+  { vendorId: 0x1a86 }, // WCH CH340 / CH341 / CH343 / CH9102
+  { vendorId: 0x0403 }, // FTDI FT232
+  { vendorId: 0x067b }, // Prolific PL2303
+  { classCode: 0x02 },  // USB CDC Control
+  { classCode: 0x0a }   // USB CDC Data
+];
+
+async function closeUsbTransport() {
+  clearInterval(usbPollTimer);
+  webUsbReading = false;
+  if (webUsbDev) {
+    const dev = webUsbDev;
+    webUsbDev = null;
+    try { if (webUsbDataIf >= 0) await dev.releaseInterface(webUsbDataIf); } catch (_) {}
+    try { if (webUsbCtrlIf >= 0 && webUsbCtrlIf !== webUsbDataIf) await dev.releaseInterface(webUsbCtrlIf); } catch (_) {}
+    try { await dev.close(); } catch (_) {}
+    webUsbDataIf = -1;
+    webUsbCtrlIf = -1;
+  }
+  try { if (serialReader) await serialReader.cancel(); } catch (_) {}
+  try { if (serialWriter) serialWriter.releaseLock(); } catch (_) {}
+  try { if (serialPort) await serialPort.close(); } catch (_) {}
+  serialPort = null;
+  serialWriter = null;
+  serialReader = null;
+  transport = null;
+  setConnBadge('', '未连接');
+  document.getElementById('btnUsb').textContent = '🔌 USB-C 直连';
+}
+
 async function toggleUsb() {
   if (transport === 'usb') {
-    clearInterval(usbPollTimer);
-    try { if (serialReader) await serialReader.cancel(); } catch (_) {}
-    try { if (serialWriter) serialWriter.releaseLock(); } catch (_) {}
-    try { if (serialPort) await serialPort.close(); } catch (_) {}
-    transport = null;
-    setConnBadge('', '未连接');
-    document.getElementById('btnUsb').textContent = '🔌 USB-C 直连';
+    await closeUsbTransport();
     return;
   }
-  if (!navigator.serial) {
-    alert('当前浏览器不支持 WebSerial，请使用桌面端 Chrome / Edge 连接 USB-C，或直接点击左侧「蓝牙连接 (BLE)」。');
+  if (!window.isSecureContext) {
+    alert('当前页面通过非加密 HTTP 局域网地址打开，浏览器已屏蔽 USB 与蓝牙接口！\n\n请通过 HTTPS（如 GitHub Pages）或电脑 localhost 访问。');
     return;
   }
+  if (navigator.serial) {
+    try {
+      serialPort = await navigator.serial.requestPort();
+      await serialPort.open({ baudRate: 115200 });
+      serialWriter = serialPort.writable.getWriter();
+      transport = 'usb';
+      setConnBadge('ok', 'USB-C 已直连');
+      document.getElementById('btnUsb').textContent = '断开 USB';
+      log('USB WebSerial 已连接');
+      readSerialLoop();
+      await usbWrite('json');
+      clearInterval(usbPollTimer);
+      usbPollTimer = setInterval(() => usbWrite('json'), 800);
+    } catch (e) {
+      log('USB 连接取消/失败: ' + e.message);
+    }
+    return;
+  }
+  if (navigator.usb) {
+    await connectWebUsb();
+    return;
+  }
+  alert('当前浏览器不支持 WebSerial 或 WebUSB！\n• 安卓手机：请使用 Chrome 浏览器打开 HTTPS 页面（不要用微信内置浏览器）\n• 苹果 iOS：系统浏览器封禁了 USB 接口，请使用安卓或电脑端。');
+}
+
+function findWebUsbPipes(device) {
+  let ctrlIf = -1;
+  let best = null;
+  for (const iface of device.configuration.interfaces) {
+    for (const alt of iface.alternates) {
+      if (alt.interfaceClass === 0x02 && ctrlIf < 0) {
+        ctrlIf = iface.interfaceNumber;
+      }
+      const epIn = alt.endpoints.find(e => e.type === 'bulk' && e.direction === 'in');
+      const epOut = alt.endpoints.find(e => e.type === 'bulk' && e.direction === 'out');
+      if (!epIn || !epOut) continue;
+      // Prefer CDC-Data (0x0A) so ESP32-C3's Interface 2 (0xFF JTAG) is never mistaken for UART
+      const isCdcData = (alt.interfaceClass === 0x0a);
+      if (!best || (isCdcData && !best.isCdcData)) {
+        best = {
+          dataIf: iface.interfaceNumber,
+          altSetting: alt.alternateSetting,
+          isCdcData,
+          epIn: epIn.endpointNumber,
+          epOut: epOut.endpointNumber,
+          pktSize: epOut.packetSize || 64
+        };
+      }
+    }
+  }
+  return best ? { ...best, ctrlIf } : null;
+}
+
+async function initWebUsbUart(device, ctrlIf, dataIf) {
+  const vid = device.vendorId;
+  // 1. Standard CDC-ACM + Espressif USB-Serial/JTAG (0x303A:0x1001)
+  if (ctrlIf >= 0 || vid === 0x303a) {
+    const idx = ctrlIf >= 0 ? ctrlIf : dataIf;
+    const coding = new Uint8Array([0x00, 0xc2, 0x01, 0x00, 0x00, 0x00, 0x08]); // 115200 8N1
+    try {
+      await device.controlTransferOut({
+        requestType: 'class', recipient: 'interface', request: 0x20, value: 0x0000, index: idx
+      }, coding);
+    } catch (_) {}
+    try {
+      // wValue=0x0003 (DTR=1, RTS=1) activates ESP32-C3 USB TX flush WITHOUT triggering reset/boot
+      await device.controlTransferOut({
+        requestType: 'class', recipient: 'interface', request: 0x22, value: 0x0003, index: idx
+      });
+    } catch (_) {}
+    return;
+  }
+  // 2. Silicon Labs CP210x (0x10C4)
+  if (vid === 0x10c4) {
+    try {
+      await device.controlTransferOut({ requestType: 'vendor', recipient: 'interface', request: 0x00, value: 0x0001, index: dataIf });
+      const baud = new Uint8Array([0x00, 0xc2, 0x01, 0x00]);
+      await device.controlTransferOut({ requestType: 'vendor', recipient: 'interface', request: 0x1e, value: 0x0000, index: dataIf }, baud);
+      await device.controlTransferOut({ requestType: 'vendor', recipient: 'interface', request: 0x07, value: 0x0303, index: dataIf });
+    } catch (_) {}
+    return;
+  }
+  // 3. WCH CH340 / CH341 vendor mode (0x1A86)
+  if (vid === 0x1a86) {
+    try {
+      await device.controlTransferOut({ requestType: 'vendor', recipient: 'device', request: 0xa1, value: 0x0000, index: 0x0000 });
+      await device.controlTransferOut({ requestType: 'vendor', recipient: 'device', request: 0x9a, value: 0x1312, index: 0xcc03 });
+      await device.controlTransferOut({ requestType: 'vendor', recipient: 'device', request: 0x9a, value: 0x0f2c, index: 0x0008 });
+      await device.controlTransferOut({ requestType: 'vendor', recipient: 'device', request: 0xa4, value: 0x00ff, index: 0x0000 });
+    } catch (_) {}
+    return;
+  }
+  // 4. FTDI FT232 (0x0403)
+  if (vid === 0x0403) {
+    try {
+      await device.controlTransferOut({ requestType: 'vendor', recipient: 'device', request: 0x00, value: 0x0000, index: 0x0000 });
+      await device.controlTransferOut({ requestType: 'vendor', recipient: 'device', request: 0x03, value: 0x001a, index: 0x0000 });
+      await device.controlTransferOut({ requestType: 'vendor', recipient: 'device', request: 0x01, value: 0x0303, index: 0x0000 });
+    } catch (_) {}
+  }
+}
+
+async function connectWebUsb() {
+  let dev = null;
   try {
-    serialPort = await navigator.serial.requestPort();
-    await serialPort.open({ baudRate: 115200 });
-    serialWriter = serialPort.writable.getWriter();
+    dev = await navigator.usb.requestDevice({ filters: WEBUSB_FILTERS });
+    const idTag = `0x${dev.vendorId.toString(16).padStart(4, '0')}:0x${dev.productId.toString(16).padStart(4, '0')}`;
+    log(`发现 USB OTG 设备 ${dev.productName || ''} (${idTag})，正在打开...`);
+    await dev.open();
+    if (!dev.configuration) {
+      await dev.selectConfiguration(1);
+    }
+    const pipes = findWebUsbPipes(dev);
+    if (!pipes) {
+      await dev.close();
+      throw new Error('未找到可用的 Bulk 串口数据端点');
+    }
+    await dev.claimInterface(pipes.dataIf);
+    if (pipes.altSetting !== 0) {
+      try { await dev.selectAlternateInterface(pipes.dataIf, pipes.altSetting); } catch (_) {}
+    }
+    if (pipes.ctrlIf >= 0 && pipes.ctrlIf !== pipes.dataIf) {
+      try { await dev.claimInterface(pipes.ctrlIf); } catch (_) {}
+    }
+    await initWebUsbUart(dev, pipes.ctrlIf, pipes.dataIf);
+
+    webUsbDev = dev;
+    webUsbDataIf = pipes.dataIf;
+    webUsbCtrlIf = pipes.ctrlIf;
+    webUsbEpIn = pipes.epIn;
+    webUsbEpOut = pipes.epOut;
+    webUsbPktSize = pipes.pktSize;
+    webUsbReading = true;
     transport = 'usb';
-    setConnBadge('ok', 'USB-C 已直连');
+
+    setConnBadge('ok', 'USB OTG 已直连');
     document.getElementById('btnUsb').textContent = '断开 USB';
-    log('USB Serial 已连接');
-    readSerialLoop();
+    log(`WebUSB OTG 已直连 (IF#${pipes.dataIf} IN:${pipes.epIn} OUT:${pipes.epOut})`);
+    readWebUsbLoop();
     await usbWrite('json');
     clearInterval(usbPollTimer);
     usbPollTimer = setInterval(() => usbWrite('json'), 800);
   } catch (e) {
-    log('USB 连接失败: ' + e.message);
+    const msg = e?.message || String(e);
+    if (dev) {
+      try { await dev.close(); } catch (_) {}
+    }
+    if (/No device selected|cancelled/i.test(msg)) {
+      log('已取消选择 USB 设备');
+      return;
+    }
+    log('WebUSB 连接失败: ' + msg);
+    if (/claimInterface|Unable to claim|Access denied|busy/i.test(msg)) {
+      const idTag = dev ? `0x${dev.vendorId.toString(16)}:0x${dev.productId.toString(16)}` : 'USB';
+      alert(
+        `⚠️ 当前手机系统内核已抢占 USB 串口驱动 (${idTag})，浏览器网页沙箱无权强拆系统驱动：\n${msg}\n\n` +
+        `可选方案：\n` +
+        `1.【免装 App】保持 OTG 线插着供电，直接点左侧「📶 蓝牙连接 (BLE)」即可无线使用全部功能！\n` +
+        `2.【纯有线】若必须走纯 USB 有线连接，需使用原生安卓 App 强制接管驱动。`
+      );
+    } else {
+      alert('WebUSB 连接失败：' + msg);
+    }
   }
 }
 
+async function readWebUsbLoop() {
+  const decoder = new TextDecoder();
+  let buf = '';
+  const isFtdi = webUsbDev && webUsbDev.vendorId === 0x0403;
+  try {
+    while (webUsbReading && webUsbDev && webUsbDev.opened) {
+      const res = await webUsbDev.transferIn(webUsbEpIn, Math.max(256, webUsbPktSize * 4));
+      if (res.status === 'stall') {
+        try { await webUsbDev.clearHalt('in', webUsbEpIn); } catch (_) {}
+        continue;
+      }
+      if (res.data && res.data.byteLength > 0) {
+        let bytes = new Uint8Array(res.data.buffer, res.data.byteOffset, res.data.byteLength);
+        if (isFtdi) {
+          // Strip FTDI's 2-byte modem status header from each maxPacketSize frame
+          const stripped = new Uint8Array(bytes.length);
+          let w = 0;
+          for (let off = 0; off < bytes.length; off += webUsbPktSize) {
+            const end = Math.min(off + webUsbPktSize, bytes.length);
+            for (let k = off + 2; k < end; k++) stripped[w++] = bytes[k];
+          }
+          bytes = stripped.subarray(0, w);
+        }
+        if (bytes.length > 0) {
+          buf += decoder.decode(bytes, { stream: true });
+          let idx;
+          while ((idx = buf.indexOf('\n')) >= 0) {
+            const line = buf.slice(0, idx).trim();
+            buf = buf.slice(idx + 1);
+            handleSerialLine(line);
+          }
+        }
+      }
+    }
+  } catch (e) {
+    if (webUsbReading) {
+      log('WebUSB 读取结束: ' + e.message);
+      await closeUsbTransport();
+    }
+  }
+}
+
+if (navigator.usb) {
+  navigator.usb.addEventListener('disconnect', ev => {
+    if (webUsbDev && ev.device === webUsbDev) {
+      log('USB OTG 设备已拔出');
+      closeUsbTransport();
+    }
+  });
+}
+if (navigator.serial) {
+  navigator.serial.addEventListener('disconnect', ev => {
+    if (serialPort && ev.target === serialPort) {
+      log('USB 串口设备已拔出');
+      closeUsbTransport();
+    }
+  });
+}
+
 async function usbWrite(line) {
+  const bytes = new TextEncoder().encode(line + '\n');
+  if (webUsbDev && webUsbDev.opened) {
+    await webUsbDev.transferOut(webUsbEpOut, bytes);
+    if (bytes.byteLength > 0 && (bytes.byteLength % webUsbPktSize) === 0) {
+      try { await webUsbDev.transferOut(webUsbEpOut, new Uint8Array(0)); } catch (_) {}
+    }
+    return;
+  }
   if (!serialWriter) return;
-  await serialWriter.write(new TextEncoder().encode(line + '\n'));
+  await serialWriter.write(bytes);
 }
 
 async function readSerialLoop() {

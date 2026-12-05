@@ -16,8 +16,9 @@
    - **板载 `BOOT` 键（`GPIO9`）一键双模切换**：
      - **短按**：切换「📸 相机热靴待命模式（蓝灯 `GPIO8` 常亮，每次快门引闪闪烁反馈）」⇄「📶 蓝牙/网页调参模式（蓝灯熄灭，自动恢复 BLE 广播）」。
      - **长按（≥0.55s）**：立即无线试闪一次。
-2. **📱 免安装单文件 Web 控制台（`web/index.html`）**
-   - 同时支持 **Web Bluetooth（手机/电脑 Chrome/Edge 蓝牙无线连接 `Godox-C3`）** 与 **WebSerial（USB-C 有线直连）**。
+2. **📱 免安装单文件 Web 控制台（[`web/index.html`](./web/index.html)）**
+   - 同时支持 **Web Bluetooth（手机/电脑 Chrome/Edge 蓝牙无线连接 `Godox-C3`）**、**桌面端 WebSerial** 以及 **安卓手机 OTG 免 App 直连（WebUSB 自动兼容层）**。
+   - 若开启仓库 GitHub Pages，手机 Chrome 可直接通过 HTTPS 在线访问：`https://sakura2222.github.io/Godox-C3-IT30PRO/web/`。
    - 支持远程修改频道（`CH1–32`）、无线 ID（`OFF / 01–99`）、组别（`ALL / A–E`）、手动功率（`1/128` ~ `1/1`）、推送功率至灯屏（`sync`）及远程试闪。
 3. **🔍 免触碰主动轮询寻灯 + 7 步二分法秒锁未知非 0 ID**
    - 闪光灯只需保持在 **`RX`（无线从属接收）模式**，全程无需触碰闪光灯屏幕或按键：
